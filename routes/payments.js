@@ -47,8 +47,11 @@ router.post('/verify', async (req, res) => {
         }
 
         // ── Google Play verification (subscriptionsv2) ────────────────────────
+        // The Flutter in_app_purchase plugin reports 'google_play' on Android;
+        // older builds/tools may send 'play_store'. Both are Play purchases.
+        const isPlayPurchase = source === 'google_play' || source === 'play_store';
         let googleData = null;
-        if (source === 'play_store') {
+        if (isPlayPurchase) {
             // verifySubscriptionPurchase now only needs the token.
             // It returns { subscriptionId, basePlanId, expiryDate, active, autoRenew, acknowledgementState }
             googleData = await verifySubscriptionPurchase(purchaseToken);
@@ -159,7 +162,7 @@ router.post('/verify', async (req, res) => {
         });
 
         // ── Acknowledge so Google doesn't auto-refund after 3 days ───────────
-        if (source === 'play_store') {
+        if (isPlayPurchase) {
             if (acknowledgementState !== 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED') {
                 await acknowledgeSubscriptionPurchase(subscriptionId, purchaseToken);
             }
