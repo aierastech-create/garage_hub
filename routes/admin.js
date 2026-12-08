@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { admin, db, adminAuth } = require('../lib/firebase');
+const { reconcileGarages } = require('../lib/reconcile');
 
 /**
  * Middleware: verify the request carries a valid Firebase ID token
@@ -326,6 +327,30 @@ router.post('/send-push-inactive-plans', requireAdminToken, async (req, res) => 
     } catch (err) {
         console.error('[send-push-inactive-plans]', err);
         return res.status(500).json({ error: err.message || 'Failed to dispatch push notifications.' });
+    }
+});
+
+/**
+ * POST /api/admin/reconcile
+ * Body: { apply?: boolean, garageId?: string, limit?: number, startAfter?: string }
+ *
+ * Re-verifies garages' Play purchase tokens against Google (one page per call;
+ * pass back nextCursor as startAfter). Dry run unless apply is true.
+ */
+router.post('/reconcile', requireAdminToken, async (req, res) => {
+    try {
+        const { apply, garageId, limit, startAfter } = req.body || {};
+        const result = await reconcileGarages({
+            apply: apply === true,
+            garageId: garageId || undefined,
+            limit: Math.min(parseInt(limit, 10) || 100, 200),
+            startAfter: startAfter || undefined,
+        });
+        console.log(`[reconcile] by ${req.caller.uid} apply=${apply === true}`, result.summary);
+        return res.json(result);
+    } catch (err) {
+        console.error('[reconcile]', err);
+        return res.status(500).json({ error: err.message || 'Reconcile failed.' });
     }
 });
 

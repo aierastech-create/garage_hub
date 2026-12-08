@@ -4,6 +4,8 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../lib/firebase');
 const { resolveTier } = require('../lib/tiers');
+const crypto = require('crypto');
+const { reconcileGarages } = require('../lib/reconcile');
 const {
     verifySubscriptionPurchase,
     acknowledgeSubscriptionPurchase,
@@ -331,6 +333,43 @@ router.post('/rtdn-webhook', async (req, res) => {
     } catch (err) {
         console.error('[rtdn-webhook] Error processing notification:', err);
         return res.sendStatus(500);
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/payments/reconcile
+// ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Admin-only. Re-verifies garages' Play purchase tokens against Google and
+ * reports (or, with apply=true, fixes) mismatches in Firestore.
+ *
+ * Auth: header  Authorization: Bearer <ADMIN_RECONCILE_SECRET>
+ *       (route is disabled when the env var is not set)
+ *
+ * Body/query: apply (bool, default false), garageId, limit (<=200, default 100),
+ *             startAfter (garage id; use nextCursor from the previous page)
+ */
+router.post('/reconcile', async (req, res) => {
+    const secret = process.env.ADMIN_RECONCILE_SECRET;
+    const given = (req.get('authorization') || '').replace(/^Bearer\s+/i, '');
+    const a = Buffer.from(given);
+    const b = Buffer.from(secret || '');
+    if (!secret || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return res.sendStatus(403);
+    }
+
+    const opts = { ...req.query, ...(req.body || {}) };
+    try {
+        const result = await reconcileGarages({
+            apply: opts.apply === true || opts.apply === 'true',
+            garageId: opts.garageId || undefined,
+            limit: Math.min(parseInt(opts.limit, 10) || 100, 200),
+            startAfter: opts.startAfter || undefined,
+        });
+        return res.json(result);
+    } catch (err) {
+        console.error('[reconcile]', err);
+        return res.status(500).json({ error: err.message });
     }
 });
 
