@@ -289,13 +289,18 @@ router.post('/rtdn-webhook', async (req, res) => {
 
         const subNotification = notification?.subscriptionNotification;
         if (!subNotification) {
-            // Could be a test notification or other type – ignore silently
+            // Test notification or another type (one-time products, voided
+            // purchases...). Log it so delivery from Play can be confirmed.
+            console.log(
+                '[rtdn-webhook] non-subscription notification:',
+                Object.keys(notification || {}).filter((k) => k !== 'packageName' && k !== 'eventTimeMillis').join(',') || 'empty'
+            );
             return res.sendStatus(200);
         }
 
         const { notificationType, purchaseToken } = subNotification;
 
-        console.log(`[rtdn-webhook] type=${notificationType}`);
+        console.log(`[rtdn-webhook] type=${notificationType} package=${notification.packageName}`);
 
         // Notification type reference:
         // 1  SUBSCRIPTION_RECOVERED        – recovered from account hold
@@ -373,6 +378,70 @@ router.post('/reconcile', async (req, res) => {
     }
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/payments/sync/:garageId
+// ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Self-heal for one garage: re-checks its stored Play token with Google and
+ * syncs Firestore. The app calls this on launch, so a missed webhook is fixed
+ * the next time the owner opens the app. Safe without auth: it takes no
+ * purchase data from the caller, only reads Google's answer for tokens we
+ * already hold.
+ */
+const _lastSync = new Map(); // garageId -> ms, best-effort throttle per instance
+router.post('/sync/:garageId', async (req, res) => {
+    const { garageId } = req.params;
+    const last = _lastSync.get(garageId) || 0;
+    if (Date.now() - last < 60_000) return res.json({ throttled: true });
+    _lastSync.set(garageId, Date.now());
+    try {
+        const { items } = await reconcileGarages({ apply: true, garageId });
+        return res.json({ result: items[0]?.result || 'no_token' });
+    } catch (err) {
+        console.error('[sync]', err);
+        return res.status(500).json({ error: 'Sync failed.' });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/payments/cron-reconcile  (Vercel Cron, see vercel.json)
+// ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Daily safety net: re-verifies every garage with Google and fixes drift.
+ * Vercel sends  Authorization: Bearer <CRON_SECRET>  – set CRON_SECRET in the
+ * project's environment variables (route is disabled when it is unset).
+ */
+router.get('/cron-reconcile', async (req, res) => {
+    const secret = process.env.CRON_SECRET;
+    const given = (req.get('authorization') || '').replace(/^Bearer\s+/i, '');
+    const a = Buffer.from(given);
+    const b = Buffer.from(secret || '');
+    if (!secret || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return res.sendStatus(403);
+    }
+    try {
+        const total = { scanned: 0, noToken: 0, ok: 0, needsFix: 0, fixed: 0, errors: 0 };
+        let cursor;
+        do {
+            const { summary, items, nextCursor } = await reconcileGarages({
+                apply: true,
+                limit: 100,
+                startAfter: cursor,
+            });
+            for (const k of Object.keys(total)) total[k] += summary[k] || 0;
+            items
+                .filter((r) => r.result === 'fixed' || r.result === 'error')
+                .forEach((r) => console.log('[cron-reconcile]', JSON.stringify(r)));
+            cursor = nextCursor;
+        } while (cursor);
+        console.log('[cron-reconcile] done', total);
+        return res.json(total);
+    } catch (err) {
+        console.error('[cron-reconcile]', err);
+        return res.status(500).json({ error: err.message });
+    }
+});
+
 // ── RTDN helpers ─────────────────────────────────────────────────────────────
 
 /**
@@ -395,8 +464,15 @@ async function _handleRenewal(purchaseToken) {
     try {
         googleData = await verifySubscriptionPurchase(purchaseToken);
     } catch (err) {
-        console.warn('[rtdn-webhook] Renewal verification failed:', err.message);
-        return;
+        // Permanent answers from Google: nothing to extend, don't retry.
+        if (/already expired|not active|No subscription line item/.test(err.message)) {
+            console.warn('[rtdn-webhook] Renewal not applicable:', err.message);
+            return;
+        }
+        // Anything else (API disabled, quota, network, bad credentials) is
+        // transient: fail the request so Pub/Sub re-delivers it.
+        console.error('[rtdn-webhook] Renewal verification failed, will retry:', err.message);
+        throw err;
     }
 
     const newExpiryDate = googleData.expiryDate ? new Date(googleData.expiryDate) : null;
